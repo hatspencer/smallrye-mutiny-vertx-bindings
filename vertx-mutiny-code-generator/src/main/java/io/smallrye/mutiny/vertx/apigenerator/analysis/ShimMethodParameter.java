@@ -1,6 +1,6 @@
 package io.smallrye.mutiny.vertx.apigenerator.analysis;
 
-import java.util.ArrayList;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 import com.github.javaparser.ast.type.Type;
@@ -9,9 +9,10 @@ import com.palantir.javapoet.CodeBlock;
 import com.palantir.javapoet.TypeName;
 
 import io.smallrye.mutiny.vertx.ReadStreamSubscriber;
-import io.smallrye.mutiny.vertx.apigenerator.shims.DelegateShimModule;
+import io.smallrye.mutiny.vertx.apigenerator.collection.VertxGenMethod;
 import io.smallrye.mutiny.vertx.apigenerator.types.JavaType;
 import io.smallrye.mutiny.vertx.apigenerator.types.ResolvedTypeDescriber;
+import io.smallrye.mutiny.vertx.apigenerator.utils.TypeArgHelper;
 import io.smallrye.mutiny.vertx.apigenerator.utils.TypeUtils;
 
 public record ShimMethodParameter(String name, Type shimType, ResolvedType originalType, boolean nullable) {
@@ -24,14 +25,14 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
     public static final TypeName DELEGATING_HANDLER_TYPE_NAME = JavaType.of(DELEGATING_HANDLER).toTypeName();
     public static final TypeName UNI_HELPER_TYPE_NAME = JavaType.of(UNI_HELPER).toTypeName();
 
-    public CodeBlock toBareVariableDeclaration(String varname, ShimClass shim) {
+    public CodeBlock toBareVariableDeclaration(String varname, ShimClass shim, VertxGenMethod method) {
 
         if (TypeUtils.isHandlerOfPromise(originalType)) {
             return handleParameterOfTypeHandlerOfPromise(varname);
         }
 
         if (TypeUtils.isHandler(originalType)) {
-            return handleParameterOfTypeHandler(shim, varname);
+            return handleParameterOfTypeHandler(shim, method, varname);
         }
 
         if (TypeUtils.isList(originalType)) {
@@ -51,7 +52,7 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
         }
 
         if (TypeUtils.isConsumer(originalType)) {
-            return handleParameterOfTypeConsumer(shim, varname);
+            return handleParameterOfTypeConsumer(shim, method, varname);
         }
 
         if (TypeUtils.isSupplierOfFuture(originalType)) {
@@ -63,7 +64,7 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
         }
 
         if (TypeUtils.isFunction(originalType)) {
-            return handleParameterOfTypeFunction(shim, varname);
+            return handleParameterOfTypeFunction(shim, method, varname);
         }
 
         if (TypeUtils.isReadStream(originalType) && TypeUtils.isPublisher(shimType)) {
@@ -109,7 +110,7 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
         return builder.build();
     }
 
-    private CodeBlock handleParameterOfTypeFunction(ShimClass shim, String varname) {
+    private CodeBlock handleParameterOfTypeFunction(ShimClass shim, VertxGenMethod method, String varname) {
         var builder = CodeBlock.builder();
         ResolvedType input = TypeUtils.getFirstParameterizedType(originalType);
         ResolvedType output = TypeUtils.getSecondParameterizedType(originalType);
@@ -165,20 +166,20 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
 
         // The input is Vert.x Gen,  but not the output.
         if (inputIsVertxGen && !outputIsVertxGen && !isOutputFuture) {
-            TypeName shimClassTypeName = JavaType.of(shim.getVertxGen(input).getShimClassName()).toTypeName();
+            CodeBlock shimItem = TypeArgHelper.newInstance(shim, method, input, "item");
             if (nullable) {
-                return builder.addStatement("$T $L = $L == null ? null : item -> $L.apply(new $T(item))",
+                return builder.addStatement("$T $L = $L == null ? null : item -> $L.apply($L)",
                         JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                         varname,
                         name,
                         name,
-                        shimClassTypeName).build();
+                        shimItem).build();
             } else {
-                return builder.addStatement("$T $L = item -> $L.apply(new $T(item))",
+                return builder.addStatement("$T $L = item -> $L.apply($L)",
                         JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                         varname,
                         name,
-                        shimClassTypeName).build();
+                        shimItem).build();
             }
         }
 
@@ -186,41 +187,44 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
             // The output is a future - we need to check if it's a Future of Vert.x Gen
             boolean futureOfVertxGen = shim.isVertxGen(TypeUtils.getFirstParameterizedType(output));
             if (futureOfVertxGen) {
-                TypeName shimClassTypeName = JavaType.of(shim.getVertxGen(input).getShimClassName()).toTypeName();
+                CodeBlock shimItem = TypeArgHelper.newInstance(shim, method, input, "item");
+                CodeBlock bareItem = bareObject(TypeUtils.getFirstParameterizedType(output), CodeBlock.of("i"));
                 if (nullable) {
                     return builder.addStatement(
-                            "$T $L = $L == null ? null : item -> $T.toFuture($L.apply(new $T(item)).map(i -> i.getDelegate()))",
+                            "$T $L = $L == null ? null : item -> $T.toFuture($L.apply($L).map(i -> $L))",
                             JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                             varname,
                             name,
                             UNI_HELPER_TYPE_NAME,
                             name,
-                            shimClassTypeName).build();
+                            shimItem,
+                            bareItem).build();
                 } else {
-                    return builder.addStatement("$T $L = item -> $T.toFuture($L.apply(new $T(item)).map(i -> i.getDelegate()))",
+                    return builder.addStatement("$T $L = item -> $T.toFuture($L.apply($L).map(i -> $L))",
                             JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                             varname,
                             UNI_HELPER_TYPE_NAME,
                             name,
-                            shimClassTypeName).build();
+                            shimItem,
+                            bareItem).build();
                 }
             } else {
-                TypeName shimClassTypeName = JavaType.of(shim.getVertxGen(input).getShimClassName()).toTypeName();
+                CodeBlock shimItem = TypeArgHelper.newInstance(shim, method, input, "item");
                 if (nullable) {
-                    return builder.addStatement("$T $L = $L == null ? null : item -> $T.toFuture($L.apply(new $T(item)))",
+                    return builder.addStatement("$T $L = $L == null ? null : item -> $T.toFuture($L.apply($L))",
                             JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                             varname,
                             name,
                             UNI_HELPER_TYPE_NAME,
                             name,
-                            shimClassTypeName).build();
+                            shimItem).build();
                 } else {
-                    return builder.addStatement("$T $L = item -> $T.toFuture($L.apply(new $T(item)))",
+                    return builder.addStatement("$T $L = item -> $T.toFuture($L.apply($L))",
                             JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                             varname,
                             UNI_HELPER_TYPE_NAME,
                             name,
-                            shimClassTypeName).build();
+                            shimItem).build();
                 }
             }
         }
@@ -241,25 +245,31 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
             }
         }
 
-        TypeName shimClassTypeName = JavaType.of(shim.getVertxGen(input).getShimClassName()).toTypeName();
+        CodeBlock bareOutput = bareObject(output,
+                CodeBlock.of("$L.apply($L)", name, TypeArgHelper.newInstance(shim, method, input, "item")));
         // Both the input and the output are Vert.x Gen, we need to unwrap the input and wrap the output.
         if (nullable) {
-            return builder.addStatement("$T $L = $L == null ? null : item -> $L.apply(new $T(item)).getDelegate()",
+            return builder.addStatement("$T $L = $L == null ? null : item -> $L",
                     JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                     varname,
                     name,
-                    name,
-                    shimClassTypeName)
+                    bareOutput)
                     .build();
         } else {
-            return builder.addStatement("$T $L = item -> $L.apply(new $T(item)).getDelegate()",
+            return builder.addStatement("$T $L = item -> $L",
                     JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                     varname,
-                    name,
-                    shimClassTypeName)
+                    bareOutput)
                     .build();
         }
 
+    }
+
+    private static CodeBlock bareObject(ResolvedType type, CodeBlock shimObject) {
+        // The type arguments of the delegate are shims, only a raw type is compatible with the bare type
+        return TypeUtils.isParameterizedType(type)
+                ? CodeBlock.of("($L) $L.getDelegate()", type.asReferenceType().getQualifiedName(), shimObject)
+                : CodeBlock.of("$L.getDelegate()", shimObject);
     }
 
     private CodeBlock handlerParameterOfTypeSupplier(ShimClass shim, String varname) {
@@ -331,25 +341,25 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
         return builder.build();
     }
 
-    private CodeBlock handleParameterOfTypeConsumer(ShimClass shim, String varname) {
+    private CodeBlock handleParameterOfTypeConsumer(ShimClass shim, VertxGenMethod method, String varname) {
         var builder = CodeBlock.builder();
         ResolvedType typeOfConsumedItems = TypeUtils.getFirstParameterizedType(originalType);
         if (shim.isVertxGen(typeOfConsumedItems)) {
-            // We have a Consumer of Vert.x Gen type, we need to unwrap each item.
-            TypeName shimClassTypeName = JavaType.of(shim.getVertxGen(typeOfConsumedItems).getShimClassName()).toTypeName();
+            // We have a Consumer of Vert.x Gen type, we need to wrap each item.
+            CodeBlock shimItem = TypeArgHelper.newInstance(shim, method, typeOfConsumedItems, "item");
             if (nullable) {
-                builder.addStatement("$T $L = $L == null ? null : item -> $L.accept(new $T(item))",
+                builder.addStatement("$T $L = $L == null ? null : item -> $L.accept($L)",
                         JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                         varname,
                         name,
                         name,
-                        shimClassTypeName);
+                        shimItem);
             } else {
-                builder.addStatement("$T $L = item -> $L.accept(new $T(item))",
+                builder.addStatement("$T $L = item -> $L.accept($L)",
                         JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                         varname,
                         name,
-                        shimClassTypeName);
+                        shimItem);
             }
         } else {
             // Reuse the consumer as is - no need to check for nullable, it will be `null` in this case.
@@ -446,7 +456,7 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
         return builder.build();
     }
 
-    private CodeBlock handleParameterOfTypeHandler(ShimClass shim, String varname) {
+    private CodeBlock handleParameterOfTypeHandler(ShimClass shim, VertxGenMethod method, String varname) {
         var builder = CodeBlock.builder();
         // We need a handler, we need to check if the received items are Vert.x gen or not, we also need to check for Void (as we would receive a Runnable and not a Consumer)
         ResolvedType type = TypeUtils.getFirstParameterizedType(originalType);
@@ -465,72 +475,33 @@ public record ShimMethodParameter(String name, Type shimType, ResolvedType origi
                         varname,
                         name);
             }
-        } else if (!shim.isVertxGen(type)) {
-            // If the original type is a handler and the type does not require conversion, we need to wrap it into a DelegatingHandler
-            if (nullable) {
-                builder.addStatement("$T $L = $L == null ? null : new $T<>($L)",
-                        JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
-                        varname,
-                        name,
-                        DELEGATING_CONSUMER_HANDLER_TYPE_NAME,
-                        name);
-            } else {
-                builder.addStatement("$T $L = new $T<>($L)",
-                        JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
-                        varname,
-                        DELEGATING_CONSUMER_HANDLER_TYPE_NAME,
-                        name);
-            }
         } else {
-            // If the original type is a handler and the type requires conversion, we need to wrap it into a DelegatingHandler and a DelegatingConsumerHandler
-            TypeName shimClassTypeName = JavaType.of(shim.getVertxGen(type).getShimClassName()).toTypeName();
+            CodeBlock handler;
+            if (shim.isVertxGen(type)) {
+                // If the original type is a handler and the type requires conversion, we need to convert each item into its shim
+                handler = CodeBlock.of(
+                        "io.smallrye.mutiny.vertx.MutinyHelper.convertHandler(io.smallrye.mutiny.vertx.MutinyHelper.convertConsumer($L), event -> $L)",
+                        name, TypeArgHelper.newInstance(shim, method, type, "event"));
+            } else {
+                // If the original type is a handler and the type does not require conversion, we need to wrap it into a DelegatingConsumerHandler
+                handler = CodeBlock.of("new $T<>($L)", DELEGATING_CONSUMER_HANDLER_TYPE_NAME, name);
+                Optional<CodeBlock> typeArg = TypeArgHelper.heldTypeArg(shim, method, type);
+                if (typeArg.isPresent()) {
+                    // The items can be bare objects, the TypeArg converts them
+                    handler = CodeBlock.of("new $T<>($L, $L::wrap)", DELEGATING_HANDLER_TYPE_NAME, handler, typeArg.get());
+                }
+            }
             if (nullable) {
-                builder.addStatement("$T $L = $L == null ? null : new $T<>(new $T<>($L), item -> new $T(item))",
+                builder.addStatement("$T $L = $L == null ? null : $L",
                         JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
                         varname,
                         name,
-                        DELEGATING_HANDLER_TYPE_NAME,
-                        DELEGATING_CONSUMER_HANDLER_TYPE_NAME,
-                        name,
-                        shimClassTypeName);
+                        handler);
             } else {
-                if (shim.isVertxGen(type)) {
-                    String firstElem = String.format("io.smallrye.mutiny.vertx.MutinyHelper.convertConsumer(%s)",
-                            name);
-
-                    var typeParameters = type.asReferenceType().typeParametersValues();
-                    String typeParameter = null;
-                    var typeParametersToWrite = new ArrayList<String>();
-                    for (ResolvedType parameter : typeParameters) {
-                        var typeField = shim.getFields().stream()
-                                .filter(field -> field instanceof DelegateShimModule.TypeVarField &&
-                                        field.getType().asClassOrInterfaceType().getTypeArguments().get().get(0)
-                                                .asClassOrInterfaceType().getName().toString().equals(parameter.describe()))
-                                .map(ShimField::getName).toList();
-                        if (typeField.isEmpty()) {
-                            typeParametersToWrite.add("__TYPE_ARG");
-                        } else {
-                            typeParametersToWrite.add(typeField.get(0));
-                        }
-                    }
-                    builder.addStatement(
-                            "$T $L = io.smallrye.mutiny.vertx.MutinyHelper.convertHandler($L, event -> $T.newInstance(($L)event $L))",
-                            JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
-                            varname,
-                            firstElem,
-                            shimClassTypeName,
-                            type.asReferenceType().getQualifiedName(),
-                            typeParametersToWrite.isEmpty() ? ""
-                                    : String.format(", %s", String.join(",", typeParametersToWrite)));
-                } else {
-                    builder.addStatement("$T $L = new $T<>(new $T<>($L), item -> new $T(item))",
-                            JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
-                            varname,
-                            DELEGATING_HANDLER_TYPE_NAME,
-                            DELEGATING_CONSUMER_HANDLER_TYPE_NAME,
-                            name,
-                            shimClassTypeName);
-                }
+                builder.addStatement("$T $L = $L",
+                        JavaType.of(ResolvedTypeDescriber.describeResolvedType(originalType)).toTypeName(),
+                        varname,
+                        handler);
             }
         }
         return builder.build();

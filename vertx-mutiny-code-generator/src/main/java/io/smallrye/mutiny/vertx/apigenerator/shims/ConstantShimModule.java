@@ -5,14 +5,15 @@ import java.util.Map;
 import java.util.Set;
 
 import com.github.javaparser.ast.AccessSpecifier;
-import com.github.javaparser.ast.type.Type;
 import com.github.javaparser.resolution.types.ResolvedType;
+import com.palantir.javapoet.CodeBlock;
 import com.palantir.javapoet.FieldSpec;
 
 import io.smallrye.mutiny.vertx.apigenerator.analysis.BaseShimField;
 import io.smallrye.mutiny.vertx.apigenerator.analysis.ShimClass;
 import io.smallrye.mutiny.vertx.apigenerator.analysis.ShimModule;
 import io.smallrye.mutiny.vertx.apigenerator.collection.VertxGenConstant;
+import io.smallrye.mutiny.vertx.apigenerator.utils.TypeArgHelper;
 
 /**
  * Handles constants.
@@ -34,10 +35,8 @@ public class ConstantShimModule implements ShimModule {
 
         private final String originalClassName;
         private final ShimClass shim;
-        private Type shimElementType;
-        private String fqn;
         private boolean isVertxGen = false;
-        private String vertxGenType;
+        private ResolvedType vertxGenType;
 
         private boolean isList;
         private boolean isSet;
@@ -58,64 +57,53 @@ public class ConstantShimModule implements ShimModule {
                 return;
             }
 
-            fqn = constant.getType().asReferenceType().erasure().asReferenceType().getQualifiedName();
+            final String fqn = constant.getType().asReferenceType().erasure().asReferenceType().getQualifiedName();
 
             if (clazz.getSource().getGenerator().getCollectionResult().isVertxGen(fqn)) {
                 isVertxGen = true;
-                vertxGenType = fqn;
+                vertxGenType = constant.getType();
             } else if (fqn.equals(List.class.getName())) {
                 isList = true;
                 ResolvedType first = constant.getType().asReferenceType().typeParametersMap().getTypes().get(0);
                 isVertxGen = clazz.getSource().getGenerator().getCollectionResult().isVertxGen(first.erasure().describe());
-                vertxGenType = first.erasure().describe();
-                shimElementType = clazz.convert(first);
+                vertxGenType = first;
             } else if (fqn.equals(Set.class.getName())) {
                 isSet = true;
                 ResolvedType first = constant.getType().asReferenceType().typeParametersMap().getTypes().get(0);
                 isVertxGen = clazz.getSource().getGenerator().getCollectionResult().isVertxGen(first.erasure().describe());
-                vertxGenType = first.erasure().describe();
-                shimElementType = clazz.convert(first);
+                vertxGenType = first;
             } else if (fqn.equals(Map.class.getName())) {
                 isMap = true;
                 ResolvedType valueType = constant.getType().asReferenceType().typeParametersMap().getTypes().get(1);
                 isVertxGen = clazz.getSource().getGenerator().getCollectionResult().isVertxGen(valueType.erasure().describe());
-                vertxGenType = valueType.erasure().describe();
-                shimElementType = clazz.convert(valueType);
+                vertxGenType = valueType;
             }
 
         }
 
         @Override
         protected void initialize(FieldSpec.Builder f) {
-            String code;
-            if (isList) {
-                if (isVertxGen) {
-                    code = "%s.%s.stream().map(item -> %s.newInstance((%s)item)).collect(java.util.stream.Collectors.toList());"
-                            .formatted(originalClassName, getName(), shimElementType, vertxGenType);
+            CodeBlock code = CodeBlock.of("$L.$L", originalClassName, getName());
+            if (isVertxGen) {
+                if (isList) {
+                    code = CodeBlock.of("$L.stream().map(item -> $L).collect(java.util.stream.Collectors.toList())",
+                            code, newInstance("item"));
+                } else if (isMap) {
+                    code = CodeBlock.of(
+                            "$L.entrySet().stream().collect(java.util.stream.Collectors.toMap(_e -> _e.getKey(), _e -> $L))",
+                            code, newInstance("_e.getValue()"));
+                } else if (isSet) {
+                    code = CodeBlock.of("$L.stream().map(item -> $L).collect(java.util.stream.Collectors.toSet())",
+                            code, newInstance("item"));
                 } else {
-                    code = "%s.%s".formatted(originalClassName, getName());
+                    code = newInstance(" " + code);
                 }
-            } else if (isMap) {
-                if (isVertxGen) {
-                    code = "%s.%s.entrySet().stream().collect(java.util.stream.Collectors.toMap(_e -> _e.getKey(), _e -> %s.newInstance((%s) _e.getValue())));"
-                            .formatted(originalClassName, getName(), shimElementType, vertxGenType);
-                } else {
-                    code = "%s.%s".formatted(originalClassName, getName());
-                }
-            } else if (isSet) {
-                if (isVertxGen) {
-                    code = "%s.%s.stream().map(item -> %s.newInstance((%s)item)).collect(java.util.stream.Collectors.toSet());"
-                            .formatted(originalClassName, getName(), shimElementType, vertxGenType);
-                } else {
-                    code = "%s.%s".formatted(originalClassName, getName());
-                }
-            } else if (isVertxGen) {
-                var type = getType().asClassOrInterfaceType().getNameWithScope();
-                code = "%s.newInstance((%s) %s.%s)".formatted(type, vertxGenType, originalClassName, getName());
-            } else {
-                code = "%s.%s".formatted(originalClassName, getName());
             }
             f.initializer(code);
+        }
+
+        private CodeBlock newInstance(String expression) {
+            return TypeArgHelper.newInstance(shim, null, vertxGenType, expression);
         }
     }
 }
